@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Christmas Eve — one spark</title>
+<style>
+  html,body{margin:0;height:100%;background:#07080c;overflow:hidden}
+  canvas{display:block}
+  #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+    color:#e8c27a;font:15px ui-monospace,Menlo,Consolas,monospace;cursor:pointer;background:rgba(0,0,0,.25);text-align:center}
+  #start b{font-size:22px;letter-spacing:1px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="start"><b>▶ click to light the tree</b><span>sound on · M to mute</span></div>
+<script>
+/* =====================================================================
+   Christmas Eve, in the dark. One spark runs along the fairy lights,
+   each bulb lighting as it passes — and each bulb is one note of the
+   music box (Silent Night, 1818). The same timeline drives picture
+   and sound.
+   ===================================================================== */
+const W = 288, H = 336;                       // low-res pixel canvas
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const smooth = v => { v = clamp(v); return v * v * (3 - 2 * v); };
+const lerp = (a, b, k) => a + (b - a) * k;
+const mix = (c1, c2, k) => c1.map((v, i) => lerp(v, c2[i], k));
+function hash(a, b = 0) { const h = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return h - Math.floor(h); }
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+/* ---------------------------------------------------------------- music */
+const TUNE = `
+D5:1.5 E5:.5 D5:1 B4:3   D5:1.5 E5:.5 D5:1 B4:3
+A5:2 A5:1 F#5:3          G5:2 G5:1 D5:3
+E5:2 E5:1 G5:1.5 F#5:.5 E5:1   D5:1.5 E5:.5 D5:1 B4:3
+E5:2 E5:1 G5:1.5 F#5:.5 E5:1   D5:1.5 E5:.5 D5:1 B4:3
+A5:2 A5:1 C6:1.5 A5:.5 F#5:1   G5:3 B5:3
+G5:1.5 D5:.5 B4:1   D5:1.5 C5:.5 A4:1   G4:6`;
+const CHORDS = 'G G G G D D G G C C G G C C G G D D G G G D G G'.split(' ');
+const ROOT = { G: 55, D: 50, C: 48 };
+function midi(n) {
+  const m = n.match(/^([A-G])(#?)(\d)$/);
+  return 12 * (+m[3] + 1) + { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }[m[1]] + (m[2] ? 1 : 0);
+}
+const hz = m => 440 * 2 ** ((m - 69) / 12);
+const NOTES = [];
+{ let beat = 0; for (const tok of TUNE.trim().split(/\s+/)) {
+    const [name, d] = tok.split(':'); NOTES.push({ name, beats: +d, beat, m: midi(name) }); beat += +d; } }
+const N = NOTES.length;                       // 46 notes -> 46 bulbs
+
+// beat -> seconds, steady until slowFrom, then a gentle ritardando
+function beatTime(beat, t0, B, slowFrom, slowLen, amt) {
+  let t = t0, x = 0; const dx = 0.05;
+  while (x < beat - 1e-9) { const s = Math.min(dx, beat - x); t += B * s * (1 + amt * smooth((x - slowFrom) / slowLen)); x += s; }
+  return t;
+}
+const T0 = 2.2, BEAT = 0.27;
+const NT = NOTES.map(n => beatTime(n.beat, T0, BEAT, 58, 12, 0.8));     // bulb i lights at NT[i]
+const T_STAR = NT[N - 1] + 1.3;
+const T_FIRE = T_STAR + 0.7;
+const V2_FROM = 32, V2_BEAT0 = NOTES[V2_FROM].beat;                      // reprise: "sleep in heavenly peace"
+const T2 = T_FIRE + 2.4, BEAT2 = 0.34;
+const t2 = beat => beatTime(beat - V2_BEAT0, T2, BEAT2, 16, 8, 0.9);
+const T_FADE = t2(72) + 2.2;
+const LOOP = T_FADE + 5.0;
+const OFF = i => T_FADE + (N - 1 - i) * 0.035;
+
+// audio events, one loop
+const EVENTS = [];
+NOTES.forEach((n, i) => EVENTS.push({ t: NT[i], type: 'pluck', f: hz(n.m), v: 0.55 }));
+[79, 83, 86, 91].forEach((m, k) => EVENTS.push({ t: T_STAR + k * 0.07, type: 'pluck', f: hz(m), v: 0.28 }));
+EVENTS.push({ t: T_FIRE - 0.15, type: 'whoosh' });
+for (let i = V2_FROM; i < N; i++) {
+  const n = NOTES[i], at = t2(n.beat);
+  EVENTS.push({ t: at, type: 'pluck', f: hz(n.m), v: 0.5 });
+  EVENTS.push({ t: at + 0.012, type: 'pluck', f: hz(n.m - 12), v: 0.18 });
+}
+for (let bar = V2_BEAT0 / 3; bar < 24; bar++) {
+  const r = ROOT[CHORDS[bar]], b = bar * 3;
+  EVENTS.push({ t: t2(b), type: 'pluck', f: hz(r), v: 0.3 });
+  EVENTS.push({ t: t2(b + 1), type: 'pluck', f: hz(r + 7), v: 0.14 });
+  EVENTS.push({ t: t2(b + 2), type: 'pluck', f: hz(r + 12), v: 0.12 });
+}
+for (let x = T_FIRE + 0.8, k = 0; x < T_FADE + 1.5; k++) { EVENTS.push({ t: x, type: 'crack', v: 0.04 + 0.1 * hash(k, 3) }); x += 0.15 + 0.6 * hash(k, 7); }
+EVENTS.sort((a, b) => a.t - b.t);
+
+/* ---------------------------------------------------------------- audio */
+let AC = null, master, wet, NB, startAt = 0, muted = false, evIdx = 0, evLoop = 0;
+function initAudio() {
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = 0.7;
+  const comp = AC.createDynamicsCompressor(); master.connect(comp); comp.connect(AC.destination);
+  const conv = AC.createConvolver(), sec = 2.4, n = AC.sampleRate * sec | 0, ir = AC.createBuffer(2, n, AC.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n) ** 3; }
+  conv.buffer = ir; wet = AC.createGain(); wet.gain.value = 0.32; wet.connect(conv); conv.connect(master);
+  NB = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+  const d = NB.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+}
+const bus = node => { node.connect(master); node.connect(wet); };
+function noise(at, dur, type, f, vol, q = 1) {
+  const s = AC.createBufferSource(); s.buffer = NB;
+  const fl = AC.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
+  const g = AC.createGain(); g.gain.setValueAtTime(vol, at); g.gain.exponentialRampToValueAtTime(1e-4, at + dur);
+  s.connect(fl); fl.connect(g); bus(g); s.start(at, Math.random() * 0.5, dur + 0.05);
+  return fl;
+}
+// one plucked tine: a pure tone that rings, a few inharmonic partials that die fast, and the tick of the pin
+function pluck(at, f, vol) {
+  const ring = 1.25 * (523 / f) ** 0.45;
+  const parts = [[1, 1, ring], [1.0022, 0.22, ring], [2, 0.38, ring * 0.4], [3.01, 0.16, ring * 0.22], [5.4, 0.2, 0.045], [8.9, 0.07, 0.018]];
+  const g0 = AC.createGain(); g0.gain.value = vol * 0.22; bus(g0);
+  for (const [r, a, tau] of parts) {
+    if (f * r > AC.sampleRate * 0.45) continue;
+    const o = AC.createOscillator(); o.frequency.value = f * r;
+    const g = AC.createGain(), end = at + Math.min(tau * 9.2, 5);
+    g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(a, at + 0.002); g.gain.exponentialRampToValueAtTime(1e-4, end);
+    o.connect(g); g.connect(g0); o.start(at); o.stop(end + 0.05);
+  }
+  noise(at, 0.012, 'highpass', 4000, vol * 0.12);
+}
+function play(e, at) {
+  if (e.type === 'pluck') pluck(at, e.f, e.v);
+  else if (e.type === 'crack') noise(at, 0.02 + 0.03 * Math.random(), 'bandpass', 1500 + 2500 * Math.random(), e.v, 2);
+  else if (e.type === 'whoosh') {
+    const fl = noise(at, 1.6, 'lowpass', 200, 0.3);
+    fl.frequency.setValueAtTime(200, at); fl.frequency.exponentialRampToValueAtTime(2500, at + 0.5); fl.frequency.exponentialRampToValueAtTime(600, at + 1.6);
+  }
+}
+function schedule() {
+  if (!AC) return;
+  const now = AC.currentTime;
+  for (let guard = 0; guard < 500; guard++) {
+    const e = EVENTS[evIdx], at = startAt + evLoop * LOOP + e.t;
+    if (at > now + 0.3) break;
+    if (at >= now - 0.05) play(e, at);
+    if (++evIdx >= EVENTS.length) { evIdx = 0; evLoop++; }
+  }
+}
+
+/* =====================================================================
+   THE ROOM — a tiny ray-traced scene. Every pixel is a ray from the
+   camera; the room is boxes, cylinders, cones and ellipsoids. Fixed
+   lights (fire, window, star) get real shadows + ambient occlusion,
+   baked once; bulbs and the spark are added live each frame.
+   ===================================================================== */
+const NPX = W * H, EPS = 1e-4;
+const V = {
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  mul: (a, s) => [a[0] * s, a[1] * s, a[2] * s], dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  len: a => Math.hypot(a[0], a[1], a[2]), norm: a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
+};
+const lin = c => c.map(v => (clamp(v, 0, 255) / 255) ** 2.2);
+const frac = v => v - Math.floor(v);
+function h2(i, j) { let h = (i * 374761393 + j * 668265263) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; }
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy, ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+  return lerp(lerp(h2(ix, iy), h2(ix + 1, iy), ux), lerp(h2(ix, iy + 1), h2(ix + 1, iy + 1), ux), uy);
+}
+const fbm = (x, y) => 0.5 * vnoise(x, y) + 0.3 * vnoise(x * 2.1 + 5, y * 2.1) + 0.2 * vnoise(x * 4.3, y * 4.3 + 9);
+
+// camera
+const CAM = [0.1, 1.5, 0.0], TGT = [-0.05, 0.62, 5];
+const CF = V.norm(V.sub(TGT, CAM)), CR = V.norm(V.cross([0, 1, 0], CF)), CU = V.cross(CF, CR);
+const TY = Math.tan(33 * Math.PI / 180), TXN = TY * W / H;
+const DIR = new Float32Array(NPX * 3);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+  const sx = (2 * (x + 0.5) / W - 1) * TXN, sy = (1 - 2 * (y + 0.5) / H) * TY;
+  const d = V.norm([CF[0] + CR[0] * sx + CU[0] * sy, CF[1] + CR[1] * sx + CU[1] * sy, CF[2] + CR[2] * sx + CU[2] * sy]);
+  DIR.set(d, (y * W + x) * 3);
+}
+function project(p) {
+  const v = V.sub(p, CAM), z = V.dot(v, CF); if (z <= 0.05) return null;
+  return [(V.dot(v, CR) / z / TXN + 1) / 2 * W, (1 - V.dot(v, CU) / z / TY) / 2 * H, V.len(v)];
+}
+
+/* ---------------------------------------------------------- primitives */
+const box = (mn, mx, mat, o = {}) => ({ k: 0, c: [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2], h: [(mx[0] - mn[0]) / 2, (mx[1] - mn[1]) / 2, (mx[2] - mn[2]) / 2], cs: 1, sn: 0, mat, ...o });
+const obox = (c, h, yaw, mat, o = {}) => ({ k: 0, c, h, cs: Math.cos(yaw), sn: Math.sin(yaw), mat, ...o });
+const vcyl = (cx, cz, r, y0, y1, mat, o = {}) => ({ k: 1, cx, cz, r, y0, y1, mat, ...o });
+const hcyl = (x0, x1, cy, cz, r, mat, o = {}) => ({ k: 2, x0, x1, cy, cz, r, mat, ...o });
+const cone = (cx, cz, y0, y1, R, mat, o = {}) => ({ k: 3, cx, cz, y0, y1, R, kk: (R / (y1 - y0)) ** 2, mat, ...o });
+const ell = (c, r, mat, o = {}) => ({ k: 4, c, r, mat, cs: Math.cos(o.yaw || 0), sn: Math.sin(o.yaw || 0), ...o });
+
+function tPrim(p, o, d) {
+  switch (p.k) {
+    case 0: {
+      let ox = o[0] - p.c[0], oy = o[1] - p.c[1], oz = o[2] - p.c[2], dx = d[0], dy = d[1], dz = d[2];
+      if (p.sn) { const c = p.cs, s = p.sn, a = c * ox - s * oz, b = s * ox + c * oz, e = c * dx - s * dz, f = s * dx + c * dz; ox = a; oz = b; dx = e; dz = f; }
+      let t1 = (-p.h[0] - ox) / dx, t2 = (p.h[0] - ox) / dx, tn = Math.min(t1, t2), tf = Math.max(t1, t2);
+      t1 = (-p.h[1] - oy) / dy; t2 = (p.h[1] - oy) / dy; tn = Math.max(tn, Math.min(t1, t2)); tf = Math.min(tf, Math.max(t1, t2));
+      t1 = (-p.h[2] - oz) / dz; t2 = (p.h[2] - oz) / dz; tn = Math.max(tn, Math.min(t1, t2)); tf = Math.min(tf, Math.max(t1, t2));
+      return (tn > tf || tn < EPS) ? -1 : tn;
+    }
+    case 1: case 2: {
+      const vert = p.k === 1;
+      const X = vert ? o[0] - p.cx : o[1] - p.cy, Z = o[2] - p.cz, dx = vert ? d[0] : d[1], dz = d[2];
+      const ax = vert ? o[1] : o[0], dax = vert ? d[1] : d[0], lo = vert ? p.y0 : p.x0, hi = vert ? p.y1 : p.x1;
+      let best = -1;
+      const a = dx * dx + dz * dz, b = 2 * (X * dx + Z * dz), c = X * X + Z * Z - p.r * p.r, disc = b * b - 4 * a * c;
+      if (disc >= 0 && a > 1e-12) { const s = Math.sqrt(disc);
+        for (const t of [(-b - s) / (2 * a), (-b + s) / (2 * a)]) { if (t > EPS) { const q = ax + t * dax; if (q >= lo && q <= hi) { best = t; break; } } } }
+      for (const cap of [lo, hi]) { const t = (cap - ax) / dax; if (t > EPS && (best < 0 || t < best)) { const qx = X + t * dx, qz = Z + t * dz; if (qx * qx + qz * qz <= p.r * p.r) best = t; } }
+      return best;
+    }
+    case 3: {
+      const X = o[0] - p.cx, Y = o[1] - p.y1, Z = o[2] - p.cz, k = p.kk;
+      const a = d[0] * d[0] + d[2] * d[2] - k * d[1] * d[1], b = 2 * (X * d[0] + Z * d[2] - k * Y * d[1]), c = X * X + Z * Z - k * Y * Y;
+      const disc = b * b - 4 * a * c; if (disc < 0) return -1;
+      const s = Math.sqrt(disc), r1 = (-b - s) / (2 * a), r2 = (-b + s) / (2 * a);
+      for (const t of r1 < r2 ? [r1, r2] : [r2, r1]) if (t > EPS) { const y = o[1] + t * d[1]; if (y >= p.y0 && y <= p.y1) return t; }
+      return -1;
+    }
+    case 4: {
+      let rx = o[0] - p.c[0], rz = o[2] - p.c[2], ex = d[0], ez = d[2];
+      if (p.sn) { const c = p.cs, s = p.sn, a = c * rx - s * rz, b = s * rx + c * rz, e = c * ex - s * ez, f = s * ex + c * ez; rx = a; rz = b; ex = e; ez = f; }
+      const ox = rx / p.r[0], oy = (o[1] - p.c[1]) / p.r[1], oz = rz / p.r[2];
+      const dx = ex / p.r[0], dy = d[1] / p.r[1], dz = ez / p.r[2];
+      const a = dx * dx + dy * dy + dz * dz, b = 2 * (ox * dx + oy * dy + oz * dz), c = ox * ox + oy * oy + oz * oz - 1, disc = b * b - 4 * a * c;
+      if (disc < 0) return -1; const s = Math.sqrt(disc), t1 = (-b - s) / (2 * a), t2 = (-b + s) / (2 * a);
+      return t1 > EPS ? t1 : t2 > EPS ? t2 : -1;
+    }
+  }
+}
+function nPrim(p, q) {          // normal + local point at a hit
+  switch (p.k) {
+    case 0: {
+      let lx = q[0] - p.c[0], ly = q[1] - p.c[1], lz = q[2] - p.c[2];
+      if (p.sn) { const c = p.cs, s = p.sn, a = c * lx - s * lz, b = s * lx + c * lz; lx = a; lz = b; }
+      const rx = Math.abs(lx) / p.h[0], ry = Math.abs(ly) / p.h[1], rz = Math.abs(lz) / p.h[2];
+      let n = rx > ry && rx > rz ? [Math.sign(lx), 0, 0] : ry > rz ? [0, Math.sign(ly), 0] : [0, 0, Math.sign(lz)];
+      if (p.sn) n = [p.cs * n[0] + p.sn * n[2], n[1], -p.sn * n[0] + p.cs * n[2]];
+      return { n, l: [lx, ly, lz] };
+    }
+    case 1: { const ly = q[1]; if (Math.abs(ly - p.y1) < 1e-3) return { n: [0, 1, 0], l: [q[0] - p.cx, ly, q[2] - p.cz], cap: 1 };
+      if (Math.abs(ly - p.y0) < 1e-3) return { n: [0, -1, 0], l: [q[0] - p.cx, ly, q[2] - p.cz], cap: 1 };
+      return { n: V.norm([q[0] - p.cx, 0, q[2] - p.cz]), l: [q[0] - p.cx, ly, q[2] - p.cz] }; }
+    case 2: { if (Math.abs(q[0] - p.x0) < 1e-3 || Math.abs(q[0] - p.x1) < 1e-3) return { n: [Math.sign(q[0] - (p.x0 + p.x1) / 2), 0, 0], l: [q[0], q[1] - p.cy, q[2] - p.cz], cap: 1 };
+      return { n: V.norm([0, q[1] - p.cy, q[2] - p.cz]), l: [q[0], q[1] - p.cy, q[2] - p.cz] }; }
+    case 3: { const X = q[0] - p.cx, Y = q[1] - p.y1, Z = q[2] - p.cz; return { n: V.norm([X, -p.kk * Y, Z]), l: [X, q[1], Z] }; }
+    case 4: { let lx = q[0] - p.c[0], ly = q[1] - p.c[1], lz = q[2] - p.c[2];
+      if (p.sn) { const a = p.cs * lx - p.sn * lz, b = p.sn * lx + p.cs * lz; lx = a; lz = b; }
+      let n = [lx / p.r[0] ** 2, ly / p.r[1] ** 2, lz / p.r[2] ** 2];
+      if (p.sn) n = [p.cs * n[0] + p.sn * n[2], n[1], -p.sn * n[0] + p.cs * n[2]];
+      return { n: V.norm(n), l: [lx, ly, lz] }; }
+  }
+}
+const XL = -2.6, XR = 2.8, YC = 2.7, ZB = 5.2, ZF = -2.5;
+function tRoom(o, d) {
+  let t = Infinity, f = -1, s;
+  s = d[0] < 0 ? (XL - o[0]) / d[0] : (XR - o[0]) / d[0]; if (s > 0 && s < t) { t = s; f = d[0] < 0 ? 'left' : 'right'; }
+  s = d[1] < 0 ? (0 - o[1]) / d[1] : (YC - o[1]) / d[1]; if (s > 0 && s < t) { t = s; f = d[1] < 0 ? 'floor' : 'ceil'; }
+  s = d[2] > 0 ? (ZB - o[2]) / d[2] : (ZF - o[2]) / d[2]; if (s > 0 && s < t) { t = s; f = d[2] > 0 ? 'back' : 'front'; }
+  return [t, f];
+}
+const ROOM_N = { left: [1, 0, 0], right: [-1, 0, 0], floor: [0, 1, 0], ceil: [0, -1, 0], back: [0, 0, -1], front: [0, 0, 1] };
+
+/* -------------------------------------------------------------- scene */
+const TX = 0.15, TZ = 4.3;
+const TIERS = [[0.3, 1.02, 0.86], [0.6, 1.3, 0.74], [0.9, 1.58, 0.61], [1.18, 1.85, 0.48], [1.45, 2.1, 0.35], [1.72, 2.33, 0.22]];
+const treeR = y => { let r = 0; for (const [a, b, R] of TIERS) if (y >= a && y <= b) r = Math.max(r, R * (b - y) / (b - a)); return r; };
+const STAR = [TX, 2.37, TZ];
+const CHAIR = [1.3, 3.45], CYAW = -0.72;
+const PR = [];
+// ceiling beams
+for (const z of [0.7, 2.7, 4.6]) PR.push(box([XL, 2.46, z - 0.11], [XR, YC, z + 0.11], 'beam'));
+// chimney breast + firebox
+PR.push(box([XL, 0, 4.55], [-2.12, YC, ZB], 'stone'), box([-1.38, 0, 4.55], [-0.9, YC, ZB], 'stone'),
+        box([-2.12, 0.86, 4.55], [-1.38, YC, ZB], 'stone', { wreath: 1 }),
+        box([-2.12, 0, 5.0], [-1.38, 0.86, ZB], 'firebrick'), box([-2.12, 0, 4.55], [-1.38, 0.1, 5.0], 'soot'),
+        box([-2.78, 0, 4.1], [-0.72, 0.09, 4.56], 'hearth'), box([-2.74, 1.02, 4.33], [-0.76, 1.12, 4.6], 'wood'));
+PR.push(hcyl(-2.03, -1.47, 0.17, 4.8, 0.065, 'log'), hcyl(-1.97, -1.52, 0.28, 4.87, 0.058, 'log'));
+[[-2.08, 'red'], [-1.62, 'white'], [-1.16, 'green']].forEach(([x, c]) => {
+  PR.push(box([x - 0.08, 0.6, 4.33], [x + 0.08, 0.88, 4.39], 'stock', { col: c }), ell([x + 0.06, 0.585, 4.36], [0.15, 0.075, 0.035], 'stock', { col: c }),
+          box([x - 0.1, 0.86, 4.31], [x + 0.1, 0.95, 4.37], 'stock', { col: c, cuff: 1 }), vcyl(x, 4.34, 0.006, 0.94, 1.0, 'brass')); });
+PR.push(hcyl(-2.74, -0.76, 1.0, 4.33, 0.048, 'garland', { fuzz: 1 }));
+// tree, stand, presents
+TIERS.forEach(([a, b, R]) => PR.push(cone(TX, TZ, a, b, R, 'tree', { fuzz: 1 })));
+PR.push(vcyl(TX, TZ, 0.07, 0.05, 0.4, 'trunk'), vcyl(TX, TZ, 0.2, 0, 0.08, 'stand'));
+[[[-0.42, 0.12, 3.95], [0.15, 0.12, 0.13], 0.3, [182, 30, 36], [236, 196, 80]], [[0.62, 0.09, 3.88], [0.13, 0.09, 0.11], -0.25, [40, 76, 160], [236, 236, 236]],
+ [[0.16, 0.07, 3.68], [0.11, 0.07, 0.1], 0.1, [226, 184, 60], [180, 30, 36]], [[-0.08, 0.16, 4.02], [0.09, 0.16, 0.09], 0.5, [36, 130, 70], [200, 36, 40]]]
+  .forEach(([c, h, yaw, col, rib]) => PR.push(obox(c, h, yaw, 'present', { col, rib })));
+// window sill, curtains, rod, bookshelf
+PR.push(box([0.86, 0.9, 5.04], [2.34, 0.96, ZB], 'sill'),
+        box([0.6, 0.5, 5.0], [0.93, 2.45, 5.12], 'curtain'), box([2.27, 0.5, 5.0], [2.6, 2.45, 5.12], 'curtain'),
+        hcyl(0.5, 2.7, 2.49, 5.1, 0.015, 'brass'), box([2.42, 0, 3.4], [XR, 2.15, ZB], 'shelf'));
+// armchair (rotated toward the fire) + throw
+const CS = 0.85, cpos = lc => { const c = Math.cos(CYAW), s = Math.sin(CYAW); return [CHAIR[0] + CS * (c * lc[0] + s * lc[2]), CS * lc[1], CHAIR[1] + CS * (-s * lc[0] + c * lc[2])]; };
+const cpart = (lc, h, mat, o) => PR.push(obox(cpos(lc), h.map(v => v * CS), CYAW, mat, o));
+const cell = (lc, r, mat, o = {}) => PR.push(ell(cpos(lc), r.map(v => v * CS), mat, { yaw: CYAW, ...o }));
+cpart([0, 0.26, 0], [0.47, 0.15, 0.4], 'chair', { skirt: 1 });                                    // base
+for (const [lx, lz] of [[-0.42, -0.34], [0.42, -0.34], [-0.42, 0.34], [0.42, 0.34]]) cpart([lx, 0.055, lz], [0.035, 0.055, 0.035], 'wood');
+cpart([0, 0.47, -0.06], [0.35, 0.07, 0.35], 'chair', { light: 1, pipe: 1 });                       // seat cushion
+cpart([0, 0.82, 0.33], [0.42, 0.36, 0.09], 'chair', { back: 1 });                                  // padded back
+cell([0, 1.16, 0.33], [0.43, 0.09, 0.11], 'chair', { light: 1 });                                  // rounded top of the back
+cell([0, 0.84, 0.25], [0.36, 0.3, 0.07], 'chair', { tuft: 1 });                                    // back cushion bulge
+for (const sx of [-1, 1]) { cpart([sx * 0.47, 0.4, 0], [0.09, 0.26, 0.41], 'chair');               // arm
+  cell([sx * 0.47, 0.68, -0.02], [0.12, 0.085, 0.43], 'chair', { light: 1 });                      // rolled arm top
+  cell([sx * 0.47, 0.5, -0.42], [0.1, 0.19, 0.03], 'chair', { light: 1 }); }                      // scrolled arm front
+cell([0.47, 0.6, 0.05], [0.14, 0.2, 0.3], 'blanket'); cell([0.2, 1.17, 0.34], [0.2, 0.1, 0.12], 'blanket');
+// side table, cocoa, cookies
+PR.push(vcyl(1.05, 2.3, 0.27, 0.56, 0.6, 'wood'), vcyl(1.05, 2.3, 0.035, 0.04, 0.56, 'wood'), vcyl(1.05, 2.3, 0.16, 0, 0.04, 'wood'),
+        vcyl(0.97, 2.25, 0.05, 0.6, 0.71, 'mug'), vcyl(1.16, 2.36, 0.095, 0.6, 0.615, 'plate'));
+// the cat (dynamic parts are rebuilt every frame)
+const CAT0 = PR.length;
+function catPrims(breath, ear) {
+  const b = 0.012 * breath, out = [
+    ell([-0.55, 0.12 + b * 0.5, 2.3], [0.3, 0.12 + b, 0.17 + b * 0.5], 'cat'),
+    ell([-0.88, 0.15, 2.18], [0.11, 0.1, 0.1], 'cat', { head: 1 }),
+    ell([-0.94, 0.245, 2.18], [0.03, 0.05, 0.022], 'cat', { ear: 1 }),
+    ell([-0.82 + 0.015 * ear, 0.245 - 0.008 * ear, 2.16], [0.03, 0.05, 0.022], 'cat', { ear: 1 }),
+    ell([-0.76, 0.045, 2.11], [0.07, 0.04, 0.05], 'cat', { paw: 1 })];
+  for (let k = 0; k <= 7; k++) { const u = k / 7; out.push(ell([-0.27 - u * 0.42, 0.05, 2.15 - 0.06 * Math.sin(u * Math.PI)], [0.045, 0.04, 0.045], 'cat', { tail: k })); }
+  return out;
+}
+PR.push(...catPrims(0, 0));
+const NCAT = PR.length - CAT0;
+
+/* ----------------------------------------------------------- textures */
+// returns sRGB albedo; may bend the normal for bumps
+function albedo(m, p, q, n, info) {
+  const [x, y, z] = q, nz = (a, b, s = 1) => (fbm(a * s, b * s) - 0.5);
+  switch (m) {
+    case 'left': case 'stone': {
+      const inside = x > -2.13 && x < -1.37 && y < 0.87 && z > 4.56 && m === 'stone';
+      const u = Math.abs(n[0]) > 0.5 ? z : x, rowH = 0.17, row = Math.floor(y / rowH), uu = u + h2(row, 7) * 0.3;
+      const col = Math.floor(uu / 0.33 + h2(row, 3)), fu = frac(uu / 0.33 + h2(row, 3)), fv = frac(y / rowH);
+      const edge = Math.min(fu * 0.33, (1 - fu) * 0.33, fv * rowH, (1 - fv) * rowH);
+      if (p && p.wreath && n[2] < -0.5) {                                  // wreath painted in relief on the chimney
+        const dx = x + 1.75, dy = y - 1.78, r = Math.hypot(dx, dy);
+        if (r > 0.13 && r < 0.27) { const k = (r - 0.2) / 0.07; n[0] += dx / r * k * 0.8; n[1] += dy / r * k * 0.8;
+          return h2(Math.floor(x * 90), Math.floor(y * 90)) > 0.9 ? [200, 24, 30] : mix([30, 92, 44], [64, 140, 66], vnoise(x * 60, y * 60)); }
+        if (Math.abs(dx) < 0.07 && dy < -0.18 && dy > -0.34) return [190, 26, 34];
+      }
+      if (inside) return edge < 0.012 ? [24, 18, 16] : mix([52, 38, 32], [74, 50, 38], h2(col, row));
+      if (edge < 0.014) return [88, 80, 70];
+      const c = mix(mix([168, 156, 138], [196, 186, 166], h2(col, row)), [140, 128, 112], h2(row, col + 9) * 0.6);
+      return c.map(v => v * (0.85 + 0.3 * nz(x + z, y, 22)) * (0.8 + 0.2 * smooth(edge / 0.04)));
+    }
+    case 'firebrick': { const fv = frac(y / 0.07), fu = frac(x / 0.16 + (Math.floor(y / 0.07) % 2) * 0.5); return (fu < 0.07 || fv < 0.1) ? [26, 18, 16] : [72 + 20 * h2(Math.floor(x / 0.16), Math.floor(y / 0.07)), 36, 26]; }
+    case 'soot': return [34, 28, 26];
+    case 'hearth': return (frac(x / 0.5) < 0.02 ? [110, 100, 92] : [176, 166, 150]).map(v => v * (0.9 + 0.2 * nz(x, z, 9)));
+    case 'wood': case 'beam': case 'trunk': {
+      const base = m === 'beam' ? [104, 66, 38] : m === 'trunk' ? [80, 50, 30] : [132, 82, 44];
+      const g = Math.sin((Math.abs(n[0]) > 0.5 ? z : x) * 6 + fbm(x * 3 + z * 3, y * 20) * 6);
+      return base.map(v => v * (0.85 + 0.12 * g));
+    }
+    case 'log': return info.cap ? (frac(Math.hypot(y - p.cy, z - p.cz) * 70) < 0.3 ? [150, 100, 60] : [190, 140, 86]) : [86, 56, 34].map(v => v * (0.7 + 0.6 * vnoise(x * 50, Math.atan2(y - p.cy, z - p.cz) * 6)));
+    case 'stock': {
+      if (p.cuff) { n[0] += (vnoise(x * 160, y * 160) - 0.5) * 1.2; n[1] += (vnoise(y * 160, x * 160) - 0.5) * 1.2; return [246, 242, 234].map(v => v * (0.9 + 0.15 * vnoise(x * 90, y * 90))); }
+      const base = p.col === 'red' ? [200, 28, 36] : p.col === 'green' ? [30, 122, 62] : [200, 28, 36];
+      if (p.col === 'white') return frac(y * 14) < 0.5 ? [238, 232, 222] : base;           // candy stripes
+      if (y < 0.63 && frac((x + 2.08) / 0.46 + 0.5) > 0.78) return [244, 240, 232];                       // white toe                                                  // white toe
+      if (Math.abs(frac(y * 9) - 0.5) < 0.08) return [240, 230, 210];                        // knitted band
+      return base.map(v => v * (0.9 + 0.15 * Math.sin(x * 260) * Math.sin(y * 260)));
+    }
+    case 'garland': { n[0] += (h2(Math.floor(x * 300), Math.floor(y * 300)) - 0.5) * 1.4; n[1] += (vnoise(x * 120, z * 120) - 0.5) * 1.4;
+      return mix([22, 74, 34], [66, 140, 64], vnoise(x * 160, y * 160)); }
+    case 'tree': {
+      const a = Math.atan2(x - TX, -(z - TZ)), fu = frac(a * 2.6 + y * 1.3), fv = frac(y * 7.5), cell = [Math.floor(a * 2.6 + y * 1.3), Math.floor(y * 7.5)];
+      if (h2(cell[0], cell[1]) > 0.74 && (fu - 0.5) ** 2 + (fv - 0.5) ** 2 < 0.06) {          // a glass bauble
+        const bx = (fu - 0.5) * 3, by = (fv - 0.5) * 3; n[0] += bx * Math.cos(a); n[2] += bx * Math.sin(a); n[1] += -by;
+        return [[200, 24, 30], [230, 180, 60], [50, 90, 200], [210, 210, 220], [180, 40, 160]][Math.floor(h2(cell[1], cell[0]) * 5)];
+      }
+      const tier = TIERS.find(([a0, b0]) => y >= a0 && y <= b0) || TIERS[0], ty = (y - tier[0]) / (tier[1] - tier[0]);
+      const br = Math.sin(a * 7 + tier[0] * 13), nn = vnoise(a * 40, y * 90);
+      n[0] += (h2(Math.floor(a * 90), Math.floor(y * 220)) - 0.5) * 1.3 + br * 0.5 * Math.cos(a); n[2] += br * 0.5 * Math.sin(a); n[1] += (nn - 0.5) * 1.0;
+      const lit = clamp(0.25 + 0.45 * Math.abs(br) + 0.35 * nn - 0.35 * (1 - ty) * 0.6 + 0.25 * ty);
+      return mix([12, 44, 24], [74, 150, 70], lit);
+    }
+    case 'stand': return [150, 28, 32];
+    case 'present': { const l = info.l, rb = Math.abs(l[0]) < 0.022 || (Math.abs(l[2]) < 0.022 && n[1] > 0.5) || (Math.abs(l[2]) < 0.022 && Math.abs(n[0]) > 0.3);
+      return (rb ? p.rib : p.col).map(v => v * (0.92 + 0.1 * vnoise(l[0] * 90, l[1] * 90))); }
+    case 'sill': return [228, 218, 198];
+    case 'curtain': { const f = Math.sin(x * 48); n[0] += f * 0.7; return [176, 28, 34].map(v => v * (0.82 + 0.18 * f)); }
+    case 'brass': return [200, 160, 80];
+    case 'shelf': {
+      if (n[0] > -0.5 || z < 3.47 || z > 5.13 || y < 0.06 || y > 2.08) return [92, 58, 34];
+      const sy = frac(y / 0.42); if (sy < 0.06) return [92, 58, 34];
+      const bk = Math.floor(z / 0.045 + Math.floor(y / 0.42) * 3.1), hgt = 0.62 + 0.3 * h2(bk, 5);
+      if (sy > hgt) return [40, 26, 18];
+      return [[140, 30, 34], [40, 70, 120], [190, 150, 70], [50, 100, 60], [120, 70, 110], [210, 196, 170]][Math.floor(h2(bk, 9) * 6)].map(v => v * (frac(z / 0.045) < 0.1 ? 0.6 : 1));
+    }
+    case 'chair': { let c = p.light ? [64, 150, 128] : p.skirt ? [40, 108, 94] : [52, 130, 112]; const l = info.l;
+      if (p.tuft) { const bu = Math.hypot(frac(l[0] * 7) - 0.5, frac(l[1] * 6) - 0.5); if (bu < 0.12) { c = c.map(v => v * 0.45); n[1] += 0.3; } }
+      if (p.k === 0) { const e = [Math.abs(l[0]) / p.h[0], Math.abs(l[1]) / p.h[1], Math.abs(l[2]) / p.h[2]].filter(v => v > 0.94).length; if (e >= 2) c = c.map(v => v * (p.pipe ? 1.25 : 0.7)); }
+      if (p.skirt && l[1] < -p.h[1] * 0.55) c = c.map(v => v * (frac(l[0] * 18) < 0.5 ? 0.75 : 0.9));  // pleated skirt
+      return c.map(v => v * (0.9 + 0.2 * vnoise(l[0] * 140, l[1] * 140))); }
+    case 'blanket': { const l = info.l, u = l[0] * 1.3 + l[2], v = l[1] * 1.3 + l[2] * 0.5; n[1] += Math.sin(l[2] * 60) * 0.3;
+      return (frac(u * 9) < 0.18 || frac(v * 9) < 0.18) ? [150, 108, 72] : [210, 184, 142]; }
+    case 'mug': return info.cap && n[1] > 0 ? [70, 40, 24] : Math.abs(y - 0.66) < 0.012 ? [236, 232, 224] : [186, 34, 40];
+    case 'plate': { const d = Math.hypot(x - 1.16, z - 2.36); return n[1] > 0 && d < 0.075 && h2(Math.floor(x * 40), Math.floor(z * 40)) > 0.45 ? [170, 110, 56] : [236, 232, 226]; }
+    case 'cat': {
+      if (p.ear) return n[2] < -0.3 && Math.abs(info.l[0]) < 0.012 ? [214, 150, 140] : [150, 134, 112];
+      if (p.head) { const l = info.l;
+        if (n[2] < -0.5) { if (Math.abs(Math.abs(l[0]) - 0.04) < 0.018 && Math.abs(l[1] - 0.005) < 0.006) return [36, 28, 24];
+          if (Math.abs(l[0]) < 0.012 && Math.abs(l[1] + 0.025) < 0.01) return [214, 124, 124];
+          if (l[1] < -0.02 && Math.abs(l[0]) < 0.06) return [232, 224, 210]; }
+        return frac(l[0] * 28) < 0.35 && l[1] > 0.02 ? [96, 84, 72] : [180, 164, 142]; }
+      if (p.paw) return [232, 224, 210];
+      if (p.tail !== undefined) return p.tail % 2 ? [96, 84, 72] : [180, 164, 142];
+      const s = Math.sin(x * 40 + y * 18 + Math.sin(z * 30) * 1.5);
+      return n[1] < -0.2 ? [210, 200, 184] : s > 0.35 ? [94, 82, 70] : [182, 166, 144];
+    }
+    // room surfaces
+    case 'back': case 'right': {
+      if (m === 'back' && x > 0.95 && x < 2.25 && y > 0.95 && y < 2.25) {
+        const inner = x > 1.0 && x < 2.2 && y > 1.0 && y < 2.2, mull = Math.abs(x - 1.4) < 0.022 || Math.abs(x - 1.8) < 0.022 || Math.abs(y - 1.6) < 0.022;
+        if (inner && !mull) { info.win = [(x - 1.0) / 1.2, (2.2 - y) / 1.2]; return [0, 0, 0]; }
+        return [232, 222, 202];
+      }
+      if (y < 0.13) return [96, 62, 36];
+      return [212, 190, 154].map(v => v * (0.93 + 0.12 * nz(x + z, y, 4)));
+    }
+    case 'ceil': return (frac(z / 0.18) < 0.06 ? [44, 28, 18] : [76, 50, 32]).map(v => v * (0.9 + 0.2 * vnoise(x * 4, z * 20)));
+    case 'front': return [120, 100, 80];
+    case 'floor': {
+      if (x > -1.55 && x < 1.05 && z > 1.6 && z < 3.75) {                // the rug
+        const e = Math.min(x + 1.55, 1.05 - x, z - 1.6, 3.75 - z), along = (x + 1.55 === e || 1.05 - x === e) ? z : x;
+        const fib = 0.9 + 0.2 * h2(Math.floor(x * 200), Math.floor(z * 200));
+        let c;
+        if (e < 0.04) c = [126, 20, 26];
+        else if (e < 0.17) c = (e > 0.07 && e < 0.14 && frac(along * 7) < 0.5) ? [36, 112, 62] : [228, 212, 176];
+        else { const dm = Math.abs(x + 0.25) / 0.6 + Math.abs(z - 2.675) / 0.42;
+          c = dm < 0.5 ? [38, 108, 66] : dm < 0.62 ? [228, 212, 176] : (h2(Math.floor(x * 9), Math.floor(z * 9)) > 0.94 && frac(x * 9) > 0.35 && frac(x * 9) < 0.65 && frac(z * 9) > 0.35 && frac(z * 9) < 0.65) ? [232, 190, 80] : [178, 32, 36]; }
+        return c.map(v => v * fib);
+      }
+      const pl = Math.floor((x + 10) / 0.15), fx = frac((x + 10) / 0.15), seg = Math.floor((z + h2(pl, 1) * 1.3) / 1.3), fz = frac((z + h2(pl, 1) * 1.3) / 1.3);
+      if (fx < 0.05 || fz < 0.008) return [64, 36, 20];
+      const base = mix([156, 92, 46], [198, 132, 70], h2(pl, seg));
+      return base.map(v => v * (0.86 + 0.14 * Math.sin(z * 26 + vnoise(x * 30, z * 3) * 6) + 0.06 * fx));
+    }
+  }
+  return [255, 0, 255];
+}
+
+/* --------------------------------------------------- G-buffer + baking */
+const G = {
+  alb: new Float32Array(NPX * 3), pos: new Float32Array(NPX * 3), nrm: new Float32Array(NPX * 3), dep: new Float32Array(NPX),
+  ao: new Float32Array(NPX), fire: new Float32Array(NPX), moon: new Float32Array(NPX), star: new Float32Array(NPX),
+  win: new Int16Array(NPX * 2).fill(-1), shiny: new Float32Array(NPX),
+};
+const FIRE_L = [[-1.75, 0.34, 4.8], [-1.75, 0.46, 4.63]], MOON_L = [1.6, 1.55, 5.0];
+function occluded(o, d, tmax, prims) {
+  for (const p of prims) { const t = tPrim(p, o, d); if (t > EPS && t < tmax) return true; }
+  return false;
+}
+function lightTerm(q, n, L, att, prims) {
+  const v = V.sub(L, q), dist = V.len(v), l = V.mul(v, 1 / dist), ndl = V.dot(n, l);
+  if (ndl <= 0) return 0;
+  return occluded(V.add(q, V.mul(n, 0.004)), l, dist - 0.01, prims) ? 0 : ndl / (dist * dist + att);
+}
+const AO_DIRS = Array.from({ length: 8 }, (_, i) => { const a = 2.4 * i, r = Math.sqrt((i + 0.5) / 8); return [r * Math.cos(a), Math.sqrt(1 - r * r), r * Math.sin(a)]; });
+function ambientOcc(q, n, prims, seed) {
+  const t1 = V.norm(Math.abs(n[1]) < 0.9 ? V.cross(n, [0, 1, 0]) : V.cross(n, [1, 0, 0])), t2 = V.cross(n, t1), rot = seed * 6.28;
+  let occ = 0; const o = V.add(q, V.mul(n, 0.004)), cr = Math.cos(rot), sr = Math.sin(rot);
+  for (const [a0, b, c0] of AO_DIRS) {
+    const a = a0 * cr - c0 * sr, c = a0 * sr + c0 * cr;
+    const d = [t1[0] * a + n[0] * b + t2[0] * c, t1[1] * a + n[1] * b + t2[1] * c, t1[2] * a + n[2] * b + t2[2] * c];
+    let tm = Math.min(0.55, tRoom(o, d)[0]);
+    for (const p of prims) { const t = tPrim(p, o, d); if (t > EPS && t < tm) tm = t; }
+    occ += 1 - tm / 0.55;
+  }
+  return 1 - 0.85 * occ / AO_DIRS.length;
+}
+function gPixel(i, prims, doBake = true) {
+  const o = CAM, d = [DIR[i * 3], DIR[i * 3 + 1], DIR[i * 3 + 2]], px = i % W, py = (i / W) | 0;
+  let best = tRoom(o, d)[0], bp = null;
+  for (const p of prims) {
+    const t = tPrim(p, o, d);
+    if (t > EPS && t < best) {
+      if (p.fuzz) { const q = V.add(o, V.mul(d, t)), nd = Math.abs(V.dot(nPrim(p, q).n, d)); if (nd < 0.4 && h2(px * 7 + 1, py * 13) < (0.4 - nd) / 0.4 * 1.1) continue;
+        if (p.mat === 'tree') { const a = Math.atan2(q[0] - TX, -(q[2] - TZ)), yb = q[1] - p.y0, tip = 0.11 * Math.abs(Math.sin(a * 7 + p.y0 * 13)) + 0.02 * vnoise(a * 40, p.y0 * 9);
+          if (yb < tip) continue; } }
+      best = t; bp = p;
+    }
+  }
+  const q = V.add(o, V.mul(d, best)), info = {};
+  let n, m;
+  if (bp) { const r = nPrim(bp, q); n = r.n.slice(); info.l = r.l; info.cap = r.cap; m = bp.mat; }
+  else { m = tRoom(o, d)[1]; n = ROOM_N[m].slice(); }
+  const geoN = n.slice();
+  const c = lin(albedo(m, bp, q, n, info));
+  n = V.norm(n); if (V.dot(n, d) > 0) n = geoN;
+  G.alb.set(c, i * 3); G.pos.set(q, i * 3); G.nrm.set(n, i * 3); G.dep[i] = best;
+  G.shiny[i] = m === 'tree' && info.l && c[0] + c[2] > 0.3 ? 1 : m === 'brass' || m === 'mug' ? 0.4 : 0;
+  if (info.win) { G.win[i * 2] = Math.min(47, info.win[0] * 48 | 0); G.win[i * 2 + 1] = Math.min(47, info.win[1] * 48 | 0); return; }
+  G.win[i * 2] = -1;
+  if (!doBake) return;
+  G.ao[i] = ambientOcc(q, geoN, prims, h2(px, py));
+  G.fire[i] = 0.5 * (lightTerm(q, geoN, FIRE_L[0], 0.05, prims) + lightTerm(q, geoN, FIRE_L[1], 0.05, prims)) * (V.dot(n, geoN) * 0.5 + 0.5);
+  G.moon[i] = lightTerm(q, n, MOON_L, 0.3, prims);
+  G.star[i] = lightTerm(q, n, STAR, 0.08, prims);
+}
+
+/* ------------------------------------------------- the wire and bulbs */
+const PATH = (() => {
+  const raw = [];
+  for (let x = -2.72; x <= -0.78; x += 0.01) raw.push([x, 0.985 - 0.04 * Math.abs(Math.sin(Math.PI * (x + 2.72) / 0.485)), 4.28]);
+  const mantelEnd = raw.length - 1;
+  const spiral = u => { const y = 0.42 + u * 1.8, a = -1.3 + u * 2.6 * 6.283, r = treeR(y) * 0.96 + 0.03; return [TX + r * Math.sin(a), y, TZ - r * Math.cos(a)]; };
+  const s0 = spiral(0), a = raw[mantelEnd];
+  for (let k = 1; k <= 30; k++) { const u = k / 30; raw.push([lerp(a[0], s0[0], u), lerp(a[1], s0[1], u) - 0.12 * Math.sin(Math.PI * u), lerp(a[2], s0[2], u)]); }
+  const treeStartIdx = raw.length - 1;
+  for (let k = 1; k <= 600; k++) raw.push(spiral(k / 600));
+  const cum = [0]; for (let i = 1; i < raw.length; i++) cum.push(cum[i - 1] + V.len(V.sub(raw[i], raw[i - 1])));
+  const at = s => { s = clamp(s, 0, cum[cum.length - 1]); let lo = 0, hi = cum.length - 1;
+    while (hi - lo > 1) { const mm = (lo + hi) >> 1; if (cum[mm] <= s) lo = mm; else hi = mm; }
+    const k = (s - cum[lo]) / Math.max(1e-6, cum[hi] - cum[lo]); return [0, 1, 2].map(j => lerp(raw[lo][j], raw[hi][j], k)); };
+  return { raw, at, mantelLen: cum[mantelEnd], treeStart: cum[treeStartIdx], len: cum[cum.length - 1] };
+})();
+const BULB_COLS = [[255, 50, 40], [255, 190, 50], [60, 230, 90], [70, 130, 255], [255, 100, 200], [255, 236, 200]];
+const BULBS = NOTES.map((nn, i) => {
+  const s = i < 14 ? lerp(0.06, PATH.mantelLen - 0.04, i / 13) : lerp(PATH.treeStart + 0.05, PATH.len - 0.02, (i - 14) / (N - 15));
+  const col = BULB_COLS[(i * 7 + 3) % 6];
+  return { s, p: PATH.at(s), col, lc: lin(col) };
+});
+
+/* ----------------------------------------------------- the night sky */
+const SKY = new Float32Array(48 * 48 * 3), SKYF = new Float32Array(48 * 48 * 3);
+{
+  const c = mk(48, 48), x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, 34); g.addColorStop(0, '#060b22'); g.addColorStop(1, '#1d2a55'); x.fillStyle = g; x.fillRect(0, 0, 48, 48);
+  for (let i = 0; i < 30; i++) { x.fillStyle = `rgba(230,235,255,${0.3 + 0.6 * hash(i, 1)})`; x.fillRect(hash(i) * 48 | 0, hash(i, 2) * 26 | 0, 1, 1); }
+  x.fillStyle = '#eef0dc'; x.beginPath(); x.arc(39, 8, 2.6, 0, 7); x.fill();
+  x.fillStyle = '#8796c2'; for (let i = 0; i < 48; i++) { const r = 30 + 2.5 * Math.sin(i * 0.17) + 1.5 * Math.sin(i * 0.5); x.fillRect(i, r, 1, 48); }
+  [[4, 29, 7, 5], [17, 31, 6, 4], [33, 28, 8, 6]].forEach(([a, b, w, h]) => {
+    x.fillStyle = '#25263a'; x.fillRect(a, b, w, h); x.fillStyle = '#d4dcf2'; for (let k = 0; k < w / 2 + 1; k++) x.fillRect(a - 1 + k, b - k, w + 2 - 2 * k, 1);
+    x.fillStyle = '#ffc455'; x.fillRect(a + 1, b + 2, 2, 2); if (w > 6) x.fillRect(a + w - 3, b + 2, 2, 2); });
+  [[12, 40, 7], [27, 41, 6], [44, 39, 8]].forEach(([a, b, h]) => { for (let k = 0; k < h * 2; k++) { const w = Math.floor(k / 2.3); x.fillStyle = k % 4 === 0 ? '#c0cbe6' : '#12263a'; x.fillRect(a - w, b - h * 2 + k, 2 * w + 1, 1); } });
+  x.fillStyle = '#b2bfdf'; x.fillRect(0, 43, 48, 5);
+  const d = x.getImageData(0, 0, 48, 48).data; for (let i = 0; i < 48 * 48; i++) for (let j = 0; j < 3; j++) SKY[i * 3 + j] = ((d[i * 4 + j] / 255) ** 2.2) * 0.75;
+}
+const FLAKES = Array.from({ length: 175 }, (_, i) => ({ x: hash(i, 11) * 48, y: hash(i, 12) * 48, v: 3 + 5 * hash(i, 13), ph: hash(i, 14) * 6.28, s: 0.5 + hash(i, 15) }));
+function updateSky(time) {
+  SKYF.set(SKY); let seen = 0;
+  for (const f of FLAKES) { const y = (f.y + time * f.v) % 48, x = ((f.x + Math.sin(time * 0.8 + f.ph) * 1.5) % 48 + 48) % 48, i = ((y | 0) * 48 + (x | 0)) * 3;
+    SKYF[i] += 0.5 * f.s; SKYF[i + 1] += 0.53 * f.s; SKYF[i + 2] += 0.58 * f.s;
+    const u = x / 48 * 1.2 + 1.0, v = 2.2 - y / 48 * 1.2; if (!(Math.abs(u - 1.4) < 0.022 || Math.abs(u - 1.8) < 0.022 || Math.abs(v - 1.6) < 0.022)) seen++; }
+  return seen;
+}
+
+/* ---------------------------------------------- bake (once, at start) */
+let BULB_TERMS = null, CAT_BOX = null, CAT_SAVE = null, ready = false;
+function bake(onDone) {
+  let row = 0;
+  const step = () => {
+    const end = Math.min(H, row + 24);
+    for (; row < end; row++) for (let x = 0; x < W; x++) gPixel(row * W + x, PR);
+    showLoading(`building the room… ${Math.round(row / H * 100)}%`);
+    if (row < H) return setTimeout(step, 0);
+    // bulbs: sparse light lists, shadowed by the tree only
+    const treeP = PR.filter(p => p.mat === 'tree' || p.mat === 'trunk');
+    BULB_TERMS = BULBS.map(b => {
+      const idx = [], val = [];
+      for (let i = 0; i < NPX; i++) { if (G.win[i * 2] >= 0) continue;
+        const q = [G.pos[i * 3], G.pos[i * 3 + 1], G.pos[i * 3 + 2]], n = [G.nrm[i * 3], G.nrm[i * 3 + 1], G.nrm[i * 3 + 2]];
+        const v = V.sub(b.p, q), d2 = V.dot(v, v), dist = Math.sqrt(d2), ndl = V.dot(n, v) / dist; if (ndl <= 0) continue;
+        let w = ndl / (d2 + 0.012); if (w < 0.06) continue;
+        if (dist > 0.12 && occluded(V.add(q, V.mul(n, 0.004)), V.mul(v, 1 / dist), dist - 0.08, treeP)) continue;
+        idx.push(i); val.push(w);
+      }
+      return { idx: Int32Array.from(idx), val: Float32Array.from(val) };
+    });
+    // screen box around the cat, for re-tracing its breathing
+    const pts = []; for (const sx of [-0.98, -0.22]) for (const sy of [0, 0.32]) for (const sz of [2.03, 2.5]) pts.push(project([sx, sy, sz]));
+    CAT_BOX = [Math.max(0, Math.floor(Math.min(...pts.map(p => p[0]))) - 1), Math.max(0, Math.floor(Math.min(...pts.map(p => p[1]))) - 1),
+               Math.min(W - 1, Math.ceil(Math.max(...pts.map(p => p[0]))) + 1), Math.min(H - 1, Math.ceil(Math.max(...pts.map(p => p[1]))) + 1)];
+    CAT_SAVE = {}; for (const k of ['ao', 'fire', 'moon', 'star']) CAT_SAVE[k] = G[k].slice();
+    ready = true; onDone();
+  };
+  step();
+}
+// breathing cat: re-trace its pixels; reuse baked light terms from nearby (cheap)
+let lastCat = -1;
+function updateCat(t) {
+  const breath = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / 3.4), pop = T_FIRE + 9.0;
+  const ear = Math.exp(-(((t - pop) / 0.09) ** 2)) + 0.7 * Math.exp(-(((t - pop - 0.35) / 0.08) ** 2));
+  const key = Math.round(breath * 6) * 10 + Math.round(ear * 3); if (key === lastCat) return; lastCat = key;
+  const cat = catPrims(breath, ear), prims = PR.slice(0, CAT0).concat(cat);
+  const [x0, y0, x1, y1] = CAT_BOX;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const i = y * W + x; gPixel(i, prims, false);
+    const isCat = (() => { const q = [G.pos[i * 3], G.pos[i * 3 + 1], G.pos[i * 3 + 2]]; return q[1] > 0.004 && q[2] < 2.55 && q[0] < -0.15; })();
+    if (isCat) { const ny = G.nrm[i * 3 + 1]; G.ao[i] = 0.55 + 0.45 * clamp(ny * 0.5 + 0.5);
+      const q = [G.pos[i * 3], G.pos[i * 3 + 1], G.pos[i * 3 + 2]], n = [G.nrm[i * 3], G.nrm[i * 3 + 1], G.nrm[i * 3 + 2]];
+      G.fire[i] = 0.5 * (lightTerm(q, n, FIRE_L[0], 0.05, prims) + lightTerm(q, n, FIRE_L[1], 0.05, prims)); G.moon[i] = lightTerm(q, n, MOON_L, 0.3, prims); G.star[i] = lightTerm(q, n, STAR, 0.08, prims); }
+    else { G.ao[i] = CAT_SAVE.ao[i]; G.fire[i] = CAT_SAVE.fire[i]; G.moon[i] = CAT_SAVE.moon[i]; G.star[i] = CAT_SAVE.star[i]; }
+  }
+}
+
+/* ----------------------------------------------------------- the story */
+function sparkPos(t) {
+  if (t < T0 - 1 || t > T_STAR) return null;
+  if (t < NT[0]) return PATH.at(lerp(0, BULBS[0].s, (t - (T0 - 1)) / (NT[0] - (T0 - 1))));
+  if (t >= NT[N - 1]) { const k = smooth((t - NT[N - 1]) / (T_STAR - NT[N - 1])), a = BULBS[N - 1].p; return [lerp(a[0], STAR[0], k), lerp(a[1], STAR[1], k), lerp(a[2], STAR[2], k)]; }
+  let i = 0; while (i < N - 1 && NT[i + 1] <= t) i++;
+  return PATH.at(lerp(BULBS[i].s, BULBS[i + 1].s, (t - NT[i]) / (NT[i + 1] - NT[i])));
+}
+function story(t) {
+  const fire = smooth((t - T_FIRE) / 2.5) * (1 - smooth((t - T_FADE) / 3));
+  const star = smooth((t - T_STAR) / 0.15) * (1 - smooth((t - T_FADE - 0.8) / 1.5));
+  const bulbs = BULBS.map((b, i) => t < NT[i] ? 0 : (1 - smooth((t - OFF(i)) / 0.4)) * (1 + 1.8 * Math.exp(-(t - NT[i]) / 0.15)));
+  let note = null; for (const e of EVENTS) { if (e.type === 'pluck' && e.t <= t && e.v > 0.3) note = e; }
+  const cap = t < T0 - 1 ? 'darkness' : t < NT[14] ? 'the spark' : t < T_STAR ? 'fairy lights' : t < T_FIRE + 0.4 ? 'the star'
+    : t < T_FIRE + 3 ? 'the fire' : t < T2 + 4 ? 'cocoa steaming' : t < T_FADE ? 'the cat sleeps' : 'goodnight';
+  return { fire, star, bulbs, lit: bulbs.filter(v => v > 0.05).length, spark: sparkPos(t), cap,
+           noteName: note && t - note.t < 2.5 ? NOTES.find(n => Math.abs(hz(n.m) - note.f) < 0.5)?.name || '' : '' };
+}
+
+/* ------------------------------------------------------- per frame */
+const HR = new Float32Array(NPX * 3), LR = new Float32Array(NPX * 3);
+const HW = W >> 1, HH = H >> 1, BL = new Float32Array(HW * HH * 3), BT = new Float32Array(HW * HH * 3);
+const OUT = new ImageData(W, H), outC = mk(W, H), outX = outC.getContext('2d');
+const GAMMA = new Uint8ClampedArray(4096); for (let i = 0; i < 4096; i++) GAMMA[i] = Math.round(255 * (i / 4095) ** (1 / 2.2));
+// FIRE bounding box on screen (flames are traced against a plane inside the firebox)
+const FBOX = (() => { const a = project([-2.12, 0.86, 4.6]), b = project([-1.38, 0.05, 4.6]); return [Math.floor(a[0]), Math.floor(a[1]), Math.ceil(b[0]), Math.ceil(b[1])]; })();
+function addPx(x, y, c, k, depth) {
+  x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= W || y >= H) return;
+  const i = y * W + x; if (depth !== undefined && depth > G.dep[i] + 0.06) return;
+  HR[i * 3] += c[0] * k; HR[i * 3 + 1] += c[1] * k; HR[i * 3 + 2] += c[2] * k;
+}
+function sprite(p, c, k, rays = 0) {
+  const s = project(p); if (!s) return false;
+  const x = Math.round(s[0]), y = Math.round(s[1]); if (x < 0 || y < 0 || x >= W || y >= H || s[2] > G.dep[y * W + x] + 0.06) return false;
+  addPx(x, y, c, k);
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) addPx(x + dx, y + dy, c, k * 0.3);
+  for (let r = 2; r <= rays; r++) { const a = k * 0.25 * (1 - r / (rays + 1)); for (const [dx, dy] of [[r, 0], [-r, 0], [0, r], [0, -r]]) addPx(x + dx, y + dy, c, a); }
+  return true;
+}
+function render(t, time) {
+  const st = story(t), F = st.fire, flick = 0.82 + 0.12 * Math.sin(time * 13) * Math.sin(time * 7.3 + 1) + 0.06 * hash(Math.floor(time * 24));
+  updateCat(t);
+  const snow = updateSky(time);
+  const warm = clamp(F + 0.05 * st.lit / N);
+  // light accumulation: bulbs (sparse)
+  LR.fill(0);
+  BULBS.forEach((b, j) => { const v = st.bulbs[j]; if (v < 0.01) return;
+    const I = 0.09 * Math.min(v, 2.2), T = BULB_TERMS[j], [r, g, bb] = b.lc;
+    for (let k = 0; k < T.idx.length; k++) { const i = T.idx[k] * 3, w = T.val[k] * I; LR[i] += r * w; LR[i + 1] += g * w; LR[i + 2] += bb * w; } });
+  const sp = st.spark;
+  const amb = [lerp(0.0012, 0.3, warm), lerp(0.0015, 0.19, warm), lerp(0.004, 0.095, warm)];
+  const fI = 3.2 * F * flick, sI = 0.45 * st.star, mI = [0.012, 0.017, 0.042];
+  for (let i = 0; i < NPX; i++) {
+    const i3 = i * 3;
+    if (G.win[i * 2] >= 0) { const s = (G.win[i * 2 + 1] * 48 + G.win[i * 2]) * 3;
+      HR[i3] = SKYF[s] + 0.04 * warm; HR[i3 + 1] = SKYF[s + 1] + 0.025 * warm; HR[i3 + 2] = SKYF[s + 2] + 0.01 * warm; continue; }
+    const ao = G.ao[i], fr = G.fire[i] * fI, mo = G.moon[i], stv = G.star[i] * sI;
+    let lr = amb[0] * ao + fr * 1.0 + mo * mI[0] + stv * 1.0 + LR[i3];
+    let lg = amb[1] * ao + fr * 0.42 + mo * mI[1] + stv * 0.78 + LR[i3 + 1];
+    let lb = amb[2] * ao + fr * 0.13 + mo * mI[2] + stv * 0.45 + LR[i3 + 2];
+    if (sp) { const dx = sp[0] - G.pos[i3], dy = sp[1] - G.pos[i3 + 1], dz = sp[2] - G.pos[i3 + 2], d2 = dx * dx + dy * dy + dz * dz;
+      const ndl = (dx * G.nrm[i3] + dy * G.nrm[i3 + 1] + dz * G.nrm[i3 + 2]) / Math.sqrt(d2);
+      if (ndl > 0) { const w = 0.11 * ndl / (d2 + 0.015); lr += w; lg += w * 0.85; lb += w * 0.6; } }
+    const sh = G.shiny[i] ? 1 + G.shiny[i] * 0.6 : 1;
+    HR[i3] = G.alb[i3] * lr * sh; HR[i3 + 1] = G.alb[i3 + 1] * lg * sh; HR[i3 + 2] = G.alb[i3 + 2] * lb * sh;
+  }
+  // flames: a sheet of fire traced inside the firebox
+  if (F > 0.01) {
+    const [x0, y0, x1, y1] = FBOX;
+    for (let y = Math.max(0, y0); y <= Math.min(H - 1, y1); y++) for (let x = Math.max(0, x0); x <= Math.min(W - 1, x1); x++) {
+      const i = y * W + x, dz = DIR[i * 3 + 2], tp = (4.76 - CAM[2]) / dz; if (G.dep[i] < tp) continue;
+      const fx = CAM[0] + DIR[i * 3] * tp, fy = CAM[1] + DIR[i * 3 + 1] * tp; if (fx < -2.1 || fx > -1.4 || fy > 0.85) continue;
+      const cx = (fx + 1.75) / 0.34, hgt = F * (0.16 + 0.34 * (1 - cx * cx)) * (0.75 + 0.35 * vnoise(fx * 7, time * 1.7));
+      const yy = (fy - 0.2) / Math.max(0.02, hgt), tur = vnoise(fx * 16 + Math.sin(time * 3 + fy * 9) * 0.6, fy * 10 - time * 5.5);
+      let dn = clamp((1 - yy) * 1.5 - 0.45 + (tur - 0.5) * 1.1) * clamp(1 - cx * cx * 0.9);
+      if (fy < 0.2) dn = 0.55 * clamp(1 - Math.abs(cx)) * F;                 // embers glowing in the bed
+      if (dn <= 0) continue;
+      const k = F * flick, i3 = i * 3;
+      HR[i3] += k * (3.2 * dn); HR[i3 + 1] += k * (1.6 * dn * dn + 0.15 * dn); HR[i3 + 2] += k * 0.5 * dn * dn * dn;
+    }
+    for (let j = 0; j < 10; j++) { const born = Math.floor(time / 0.13) * 0.13 - j * 0.13, age = time - born; if (age > 1.2) continue;
+      sprite([-1.75 + (hash(born, 4) - 0.5) * 0.5 + Math.sin(age * 5 + j) * 0.03, 0.3 + age * 0.45, 4.72], [1, 0.45, 0.1], 1.5 * F * (1 - age / 1.2)); }
+  }
+  // bulbs, star, spark, embers, steam
+  BULBS.forEach((b, j) => { const v = st.bulbs[j]; if (v < 0.01) return; const tw = 0.85 + 0.15 * Math.sin(time * 3 + j * 1.7);
+    sprite(b.p, b.lc.map(c => c * 0.75 + 0.25), 2.6 * Math.min(v, 2.6) * tw, v > 1.3 ? 3 : 0); });
+  if (st.star > 0.01) sprite(STAR, [1, 0.85, 0.55], 6 * st.star, 7 + Math.round(1.5 * Math.sin(time * 2.2)));
+  if (sp) {
+    for (let k = 1; k < 14; k++) { const p = sparkPos(t - k * 0.02); if (p) { const s = project(p); if (s) addPx(s[0], s[1], [1, 0.55, 0.2], 1.4 * (1 - k / 14), s[2]); } }
+    for (let j = 0; j < 16; j++) { const born = Math.floor(t / 0.05) * 0.05 - j * 0.05, age = t - born, p = sparkPos(born); if (!p || age > 0.8) continue;
+      const q = [p[0] + (hash(born, 1) - 0.5) * 0.15 * age, p[1] - 0.7 * age * age, p[2] + (hash(born, 2) - 0.5) * 0.1 * age], s = project(q);
+      if (s) addPx(s[0], s[1], [1, 0.5 + 0.3 * hash(born, 3), 0.15], 1.6 * (1 - age / 0.8), s[2]); }
+    sprite(sp, [1, 0.95, 0.85], 9, 3 + Math.round(1.5 + 1.5 * Math.sin(time * 40)));
+  }
+  for (let k = 0; k < 36; k++) { const age = (time * 0.4 + hash(k, 23)) % 1;
+    const s = project([0.97 + Math.sin(age * 6 + k) * age * 0.04, 0.72 + age * 0.3, 2.25]); if (s) addPx(s[0], s[1], [1, 0.95, 0.9], 0.12 * (1 - age) * F); }
+
+  // bloom: half-res bright pass, blurred, added back
+  BL.fill(0);
+  for (let y = 0; y < HH; y++) for (let x = 0; x < HW; x++) { const o = (y * HW + x) * 3;
+    for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) { const i = ((y * 2 + dy) * W + x * 2 + dx) * 3;
+      for (let c = 0; c < 3; c++) BL[o + c] += Math.max(0, HR[i + c] - 0.7) * 0.25; } }
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 0; y < HH; y++) for (let x = 0; x < HW; x++) for (let c = 0; c < 3; c++) { let s = 0;
+      for (let k = -3; k <= 3; k++) s += BL[(y * HW + clamp(x + k, 0, HW - 1)) * 3 + c]; BT[(y * HW + x) * 3 + c] = s / 7; }
+    for (let y = 0; y < HH; y++) for (let x = 0; x < HW; x++) for (let c = 0; c < 3; c++) { let s = 0;
+      for (let k = -3; k <= 3; k++) s += BT[(clamp(y + k, 0, HH - 1) * HW + x) * 3 + c]; BL[(y * HW + x) * 3 + c] = s / 7; }
+  }
+  // tone map, vignette, grain
+  const D = OUT.data, expo = 1.9;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, i3 = i * 3, b3 = (Math.min(HH - 1, y >> 1) * HW + Math.min(HW - 1, x >> 1)) * 3;
+    const vx = x / W - 0.5, vy = y / H - 0.5, vig = 1 - 0.55 * (vx * vx + vy * vy) * 2, gr = (Math.random() - 0.5) * 5;
+    for (let c = 0; c < 3; c++) { const v = (HR[i3 + c] + BL[b3 + c] * 1.6) * vig;
+      D[i * 4 + c] = GAMMA[Math.max(0, Math.min(4095, (1 - Math.exp(-v * expo)) * 4095 | 0))] + gr; }
+    D[i * 4 + 3] = 255;
+  }
+  outX.putImageData(OUT, 0, 0);
+  return { st, snow };
+}
+
+/* ------------------------------------------------------- presentation */
+const view = document.getElementById('c'), vc = view.getContext('2d');
+let S = 3, OX = 0, OY = 0, dots = null, HUD = 0, loadingMsg = '';
+function showLoading(m) { loadingMsg = m; }
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  view.width = innerWidth * dpr; view.height = innerHeight * dpr; view.style.width = innerWidth + 'px'; view.style.height = innerHeight + 'px';
+  HUD = Math.round(26 * dpr);
+  S = Math.min(view.width / W, view.height / H);
+  OX = Math.round((view.width - W * S) / 2); OY = Math.round((view.height - H * S) / 2);
+  const s = Math.max(1, Math.round(S)); dots = null;
+  if (s >= 3) { const d = mk(s, s), c = d.getContext('2d'); c.fillStyle = 'rgba(0,0,0,0.2)'; c.fillRect(0, 0, s, s);
+    c.globalCompositeOperation = 'destination-out'; const g = c.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s * 0.62);
+    g.addColorStop(0, 'rgba(0,0,0,1)'); g.addColorStop(0.6, 'rgba(0,0,0,1)'); g.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = g; c.fillRect(0, 0, s, s);
+    dots = vc.createPattern(d, 'repeat');
+    dots.setTransform && dots.setTransform(new DOMMatrix().scale(S / s)); }
+}
+addEventListener('resize', resize); resize();
+
+let started = false; const pStart = performance.now() / 1000;
+function clock() { return started ? AC.currentTime - startAt : 0.3; }
+function loop() {
+  vc.fillStyle = '#07080c'; vc.fillRect(0, 0, view.width, view.height);
+  const fs = Math.max(11, Math.round(HUD * 0.55));
+  vc.font = `${fs}px ui-monospace,Menlo,Consolas,monospace`; vc.textBaseline = 'middle';
+  if (!ready) { vc.fillStyle = '#e7c07a'; vc.fillText(loadingMsg, OX + 6, view.height / 2); requestAnimationFrame(loop); return; }
+  schedule();
+  const T = clock(), t = ((T % LOOP) + LOOP) % LOOP, time = performance.now() / 1000 - pStart;
+  const { st, snow } = render(t, time);
+  vc.imageSmoothingEnabled = true; vc.imageSmoothingQuality = 'high'; vc.drawImage(outC, OX, OY, W * S, H * S);
+  if (dots) { vc.save(); vc.translate(OX, OY); vc.fillStyle = dots; vc.fillRect(0, 0, W * S, H * S); vc.restore(); }
+  vc.fillStyle = '#e7c07a';
+  vc.shadowColor = 'rgba(0,0,0,0.8)'; vc.shadowBlur = 4;
+  vc.fillText(`bulbs ${String(st.lit).padStart(2, ' ')}/${N} · fire ${st.fire.toFixed(1)} · snow ${snow}`, OX + 10, OY + HUD * 0.7);
+  vc.fillStyle = '#8f9bb0';
+  vc.fillText(`♪ ${st.noteName || '—'}  ·  ${st.cap}${muted ? '  ·  muted' : ''}`, OX + 10, OY + H * S - HUD * 0.7);
+  vc.shadowBlur = 0;
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+setTimeout(() => bake(() => {}), 30);
+
+document.getElementById('start').addEventListener('click', e => {
+  initAudio(); AC.resume(); startAt = AC.currentTime + 0.1; evIdx = 0; evLoop = 0; started = true; e.currentTarget.remove();
+});
+addEventListener('keydown', e => { if (e.key.toLowerCase() === 'm' && AC) { muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.7, AC.currentTime, 0.05); } });
+</script>
+</body>
+</html>
